@@ -26,67 +26,95 @@ jobs:
           distribution: temurin
           java-version: 21
 
-      - name: Extract every ZIP and locate the web app
+      - name: Find and extract ALL ZIP files
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p _build/extracted www
           python3 <<'PYTHON'
           import shutil, zipfile
           from pathlib import Path
 
           repo = Path(".").resolve()
-          excluded = {".git", "node_modules", ".gradle", "android", "_build"}
-          extracted = repo / "_build" / "extracted"
-          extracted.mkdir(parents=True, exist_ok=True)
+          extract_root = repo / "_zip_extracted"
+          extract_root.mkdir(exist_ok=True)
+          ignored = {".git", "node_modules", ".gradle", "android"}
+          extracted_archives = set()
 
-          def safe_extract(zf, dest):
-              dest = dest.resolve()
-              for item in zf.infolist():
-                  target = (dest / item.filename).resolve()
-                  if target != dest and dest not in target.parents:
-                      raise RuntimeError("Unsafe ZIP path: " + item.filename)
-              zf.extractall(dest)
-
-          seen = set()
-          for depth in range(6):
+          # Keep discovering ZIPs, including ZIPs found inside other ZIPs.
+          # No archive filename is hard-coded.
+          for depth in range(20):
               archives = []
-              for item in repo.rglob("*"):
-                  if item.is_file() and item.suffix.lower() == ".zip":
-                      rel = item.relative_to(repo)
-                      if not any(part in excluded for part in rel.parts) and item.resolve() not in seen:
-                          archives.append(item)
+              for p in repo.rglob("*"):
+                  if not p.is_file() or p.suffix.lower() != ".zip":
+                      continue
+                  rel_parts = p.relative_to(repo).parts
+                  if any(part in ignored for part in rel_parts):
+                      continue
+                  resolved = str(p.resolve())
+                  if resolved not in extracted_archives:
+                      archives.append(p)
+
               if not archives:
                   break
-              for archive in archives:
-                  seen.add(archive.resolve())
-                  dest = extracted / ("zip_%03d" % len(seen))
-                  dest.mkdir(parents=True, exist_ok=True)
-                  print("Extracting:", archive.relative_to(repo))
-                  with zipfile.ZipFile(archive) as zf:
-                      safe_extract(zf, dest)
 
+              for archive in archives:
+                  resolved = str(archive.resolve())
+                  extracted_archives.add(resolved)
+                  destination = extract_root / ("archive_%04d" % len(extracted_archives))
+                  destination.mkdir(parents=True, exist_ok=True)
+                  print("Extracting ZIP:", archive.relative_to(repo))
+                  try:
+                      with zipfile.ZipFile(archive) as zf:
+                          for member in zf.infolist():
+                              target = (destination / member.filename).resolve()
+                              if target != destination.resolve() and destination.resolve() not in target.parents:
+                                  raise RuntimeError("Unsafe ZIP entry: " + member.filename)
+                          zf.extractall(destination)
+                  except zipfile.BadZipFile:
+                      print("Skipping invalid ZIP:", archive.relative_to(repo))
+
+          # Search BOTH the repository and every extraction directory.
+          # Do not exclude _zip_extracted: that's where ZIP contents live.
           candidates = []
-          for item in repo.rglob("index.html"):
-              rel = item.relative_to(repo)
-              if any(part in excluded for part in rel.parts):
+          for p in repo.rglob("index.html"):
+              parts = p.relative_to(repo).parts
+              if any(part in ignored for part in parts):
+                  continue
+              if "_build" in parts or "android" in parts:
                   continue
               score = 0
-              if (item.parent / "app.js").exists(): score += 5
-              if (item.parent / "style.css").exists(): score += 5
-              if (item.parent / "assets").exists(): score += 1
-              candidates.append((score, -len(rel.parts), item))
+              if (p.parent / "app.js").is_file(): score += 10
+              if (p.parent / "style.css").is_file(): score += 10
+              if (p.parent / "manifest.webmanifest").is_file(): score += 2
+              if (p.parent / "assets").is_dir(): score += 1
+              candidates.append((score, -len(parts), p))
 
           if not candidates:
-              raise SystemExit("No index.html found. Upload a ZIP containing the web app.")
+              raise SystemExit(
+                  "ERROR: ZIP files were extracted, but no index.html was found in their contents. "
+                  "The uploaded ZIP must contain a web app (index.html and its assets)."
+              )
 
           candidates.sort(reverse=True)
           source = candidates[0][2].parent
-          print("Using app folder:", source.relative_to(repo))
-          shutil.copytree(source, repo / "www", dirs_exist_ok=True,
-                          ignore=shutil.ignore_patterns(".git", "node_modules", ".DS_Store"))
-          if not (repo / "www" / "index.html").exists():
-              raise SystemExit("Could not prepare www/index.html")
+          print("Selected application folder:", source.relative_to(repo))
+
+          www = repo / "www"
+          if www.exists():
+              shutil.rmtree(www)
+          shutil.copytree(
+              source, www,
+              ignore=shutil.ignore_patterns(".git", "node_modules", ".DS_Store", "*.zip")
+          )
+
+          if not (www / "index.html").is_file():
+              raise SystemExit("ERROR: www/index.html was not created.")
+
+          print("Application files copied to www/:")
+          for p in sorted(www.rglob("*")):
+              if p.is_file():
+                  print("  ", p.relative_to(www))
+          print("Total ZIP archives extracted:", len(extracted_archives))
           PYTHON
 
       - name: Create Capacitor Android project
@@ -100,7 +128,9 @@ jobs:
             "private": true
           }
           JSON
+
           npm install --no-audit --no-fund @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+
           cat > capacitor.config.json <<'JSON'
           {
             "appId": "com.nashr.studio",
@@ -109,6 +139,7 @@ jobs:
             "bundledWebRuntime": false
           }
           JSON
+
           npx cap add android
           npx cap sync android
 
