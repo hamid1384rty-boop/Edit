@@ -19,14 +19,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Prepare static site
         run: |
-          mkdir -p _site
-          cp index.html style.css app.js _site/
-          if [ -f manifest.webmanifest ]; then cp manifest.webmanifest _site/; fi
-          if [ -f sw.js ]; then cp sw.js _site/; fi
+          mkdir -p _src _site
+          for z in *.zip; do
+            if [ -f "$z" ]; then unzip -oq "$z" -d _src; fi
+          done
+          INDEX=$(find _src -name index.html | head -n 1)
+          if [ -n "$INDEX" ]; then
+            ROOT=$(dirname "$INDEX")
+          else
+            ROOT=.
+          fi
+          cp "$ROOT/index.html" "$ROOT/style.css" "$ROOT/app.js" _site/
+          if [ -f "$ROOT/manifest.webmanifest" ]; then cp "$ROOT/manifest.webmanifest" _site/; fi
+          sed -i 's/>\\n</>\n</g' _site/index.html
+          sed -i 's/ctx\.stroke()}\\n else/ctx.stroke()}\n else/' _site/app.js
           touch _site/.nojekyll
 
       - name: Configure GitHub Pages
