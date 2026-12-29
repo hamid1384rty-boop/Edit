@@ -1,160 +1,90 @@
-name: Build Android APK
+name: Build APK
 
 on:
-  workflow_dispatch:
   push:
     branches: [main, master]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  build-apk:
+  apk:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - name: Prepare web files
+        run: |
+          mkdir -p _src www
+          for z in *.zip; do
+            if [ -f "$z" ]; then unzip -oq "$z" -d _src; fi
+          done
+          INDEX=$(find _src -name index.html | head -n 1)
+          if [ -n "$INDEX" ]; then
+            ROOT=$(dirname "$INDEX")
+          else
+            ROOT=.
+          fi
+          cp "$ROOT/index.html" "$ROOT/style.css" "$ROOT/app.js" www/
+          if [ -f "$ROOT/manifest.webmanifest" ]; then cp "$ROOT/manifest.webmanifest" www/; fi
+          sed -i 's/>\\n</>\n</g' www/index.html
+          sed -i 's/ctx\.stroke()}\\n else/ctx.stroke()}\n else/' www/app.js
+          touch www/.nojekyll
+
+      - name: Add Android file saving
+        run: |
+          cat > www/native.js <<'EOF'
+          (function () {
+            const cap = window.Capacitor;
+            if (!cap || !cap.isNativePlatform()) return;
+            const { Filesystem, Share } = cap.Plugins;
+            const original = HTMLAnchorElement.prototype.click;
+            HTMLAnchorElement.prototype.click = function () {
+              if (!this.download || !/^(blob|data):/.test(this.href)) return original.call(this);
+              const name = this.download;
+              fetch(this.href).then(r => r.blob()).then(blob => new Promise((ok, fail) => {
+                const reader = new FileReader();
+                reader.onload = () => ok(reader.result.split(',')[1]);
+                reader.onerror = fail;
+                reader.readAsDataURL(blob);
+              }))
+                .then(data => Filesystem.writeFile({ path: name, data: data, directory: 'CACHE' }))
+                .then(file => Share.share({ title: name, files: [file.uri] }))
+                .catch(err => { if (!/cancel/i.test(err.message)) alert('ذخیره فایل ناموفق بود: ' + err.message); });
+            };
+          })();
+          EOF
+          sed -i 's#<script[^>]*app\.js#<script src="native.js"></script>&#' www/index.html
+          grep -q 'native.js' www/index.html
+
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
 
-      - name: Set up Java
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 21
 
-      - name: Find and extract ALL ZIP files
-        shell: bash
+      - name: Create Android project
         run: |
-          set -euo pipefail
-          python3 <<'PYTHON'
-          import shutil, zipfile
-          from pathlib import Path
-
-          repo = Path(".").resolve()
-          extract_root = repo / "_zip_extracted"
-          extract_root.mkdir(exist_ok=True)
-          ignored = {".git", "node_modules", ".gradle", "android"}
-          extracted_archives = set()
-
-          # Keep discovering ZIPs, including ZIPs found inside other ZIPs.
-          # No archive filename is hard-coded.
-          for depth in range(20):
-              archives = []
-              for p in repo.rglob("*"):
-                  if not p.is_file() or p.suffix.lower() != ".zip":
-                      continue
-                  rel_parts = p.relative_to(repo).parts
-                  if any(part in ignored for part in rel_parts):
-                      continue
-                  resolved = str(p.resolve())
-                  if resolved not in extracted_archives:
-                      archives.append(p)
-
-              if not archives:
-                  break
-
-              for archive in archives:
-                  resolved = str(archive.resolve())
-                  extracted_archives.add(resolved)
-                  destination = extract_root / ("archive_%04d" % len(extracted_archives))
-                  destination.mkdir(parents=True, exist_ok=True)
-                  print("Extracting ZIP:", archive.relative_to(repo))
-                  try:
-                      with zipfile.ZipFile(archive) as zf:
-                          for member in zf.infolist():
-                              target = (destination / member.filename).resolve()
-                              if target != destination.resolve() and destination.resolve() not in target.parents:
-                                  raise RuntimeError("Unsafe ZIP entry: " + member.filename)
-                          zf.extractall(destination)
-                  except zipfile.BadZipFile:
-                      print("Skipping invalid ZIP:", archive.relative_to(repo))
-
-          # Search BOTH the repository and every extraction directory.
-          # Do not exclude _zip_extracted: that's where ZIP contents live.
-          candidates = []
-          for p in repo.rglob("index.html"):
-              parts = p.relative_to(repo).parts
-              if any(part in ignored for part in parts):
-                  continue
-              if "_build" in parts or "android" in parts:
-                  continue
-              score = 0
-              if (p.parent / "app.js").is_file(): score += 10
-              if (p.parent / "style.css").is_file(): score += 10
-              if (p.parent / "manifest.webmanifest").is_file(): score += 2
-              if (p.parent / "assets").is_dir(): score += 1
-              candidates.append((score, -len(parts), p))
-
-          if not candidates:
-              raise SystemExit(
-                  "ERROR: ZIP files were extracted, but no index.html was found in their contents. "
-                  "The uploaded ZIP must contain a web app (index.html and its assets)."
-              )
-
-          candidates.sort(reverse=True)
-          source = candidates[0][2].parent
-          print("Selected application folder:", source.relative_to(repo))
-
-          www = repo / "www"
-          if www.exists():
-              shutil.rmtree(www)
-          shutil.copytree(
-              source, www,
-              ignore=shutil.ignore_patterns(".git", "node_modules", ".DS_Store", "*.zip")
-          )
-
-          if not (www / "index.html").is_file():
-              raise SystemExit("ERROR: www/index.html was not created.")
-
-          print("Application files copied to www/:")
-          for p in sorted(www.rglob("*")):
-              if p.is_file():
-                  print("  ", p.relative_to(www))
-          print("Total ZIP archives extracted:", len(extracted_archives))
-          PYTHON
-
-      - name: Create Capacitor Android project
-        shell: bash
-        run: |
-          set -euo pipefail
-          cat > package.json <<'JSON'
-          {
-            "name": "nashr-studio-android",
-            "version": "1.0.0",
-            "private": true
-          }
-          JSON
-
-          npm install --no-audit --no-fund @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
-
-          cat > capacitor.config.json <<'JSON'
-          {
-            "appId": "com.nashr.studio",
-            "appName": "Nashr Studio",
-            "webDir": "www",
-            "bundledWebRuntime": false
-          }
-          JSON
-
+          npm init -y
+          npm install @capacitor/core@8 @capacitor/android@8 @capacitor/filesystem@8 @capacitor/share@8
+          npm install -D @capacitor/cli@8
+          npx cap init "Nashr Studio" ir.nashr.studio --web-dir www
           npx cap add android
           npx cap sync android
 
-      - name: Build debug APK
-        shell: bash
+      - name: Build APK
         run: |
-          set -euo pipefail
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: Nashr-Studio-APK
+          name: NashrStudio-APK
           path: android/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-          retention-days: 30
