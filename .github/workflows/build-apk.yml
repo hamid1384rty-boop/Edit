@@ -1,90 +1,129 @@
-name: Build APK
+name: Build Android APK
 
 on:
+  workflow_dispatch:
   push:
     branches: [main, master]
-  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  apk:
+  build-apk:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@v4
 
-      - name: Prepare web files
-        run: |
-          mkdir -p _src www
-          for z in *.zip; do
-            if [ -f "$z" ]; then unzip -oq "$z" -d _src; fi
-          done
-          INDEX=$(find _src -name index.html | head -n 1)
-          if [ -n "$INDEX" ]; then
-            ROOT=$(dirname "$INDEX")
-          else
-            ROOT=.
-          fi
-          cp "$ROOT/index.html" "$ROOT/style.css" "$ROOT/app.js" www/
-          if [ -f "$ROOT/manifest.webmanifest" ]; then cp "$ROOT/manifest.webmanifest" www/; fi
-          sed -i 's/>\\n</>\n</g' www/index.html
-          sed -i 's/ctx\.stroke()}\\n else/ctx.stroke()}\n else/' www/app.js
-          touch www/.nojekyll
-
-      - name: Add Android file saving
-        run: |
-          cat > www/native.js <<'EOF'
-          (function () {
-            const cap = window.Capacitor;
-            if (!cap || !cap.isNativePlatform()) return;
-            const { Filesystem, Share } = cap.Plugins;
-            const original = HTMLAnchorElement.prototype.click;
-            HTMLAnchorElement.prototype.click = function () {
-              if (!this.download || !this.href.startsWith('blob:')) return original.call(this);
-              const name = this.download;
-              fetch(this.href).then(r => r.blob()).then(blob => new Promise((ok, fail) => {
-                const reader = new FileReader();
-                reader.onload = () => ok(reader.result.split(',')[1]);
-                reader.onerror = fail;
-                reader.readAsDataURL(blob);
-              }))
-                .then(data => Filesystem.writeFile({ path: name, data: data, directory: 'CACHE' }))
-                .then(file => Share.share({ title: name, files: [file.uri] }))
-                .catch(err => { if (!/cancel/i.test(err.message)) alert('ذخیره فایل ناموفق بود: ' + err.message); });
-            };
-          })();
-          EOF
-          sed -i 's#<script[^>]*app\.js#<script src="native.js"></script>&#' www/index.html
-          grep -q 'native.js' www/index.html
-
-      - uses: actions/setup-node@v5
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      - uses: actions/setup-java@v5
+      - name: Set up Java
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 21
 
-      - name: Create Android project
+      - name: Extract every ZIP and locate the web app
+        shell: bash
         run: |
-          npm init -y
-          npm install @capacitor/core@8 @capacitor/android@8 @capacitor/filesystem@8 @capacitor/share@8
-          npm install -D @capacitor/cli@8
-          npx cap init "Nashr Studio" ir.nashr.studio --web-dir www
+          set -euo pipefail
+          mkdir -p _build/extracted www
+          python3 <<'PYTHON'
+          import shutil, zipfile
+          from pathlib import Path
+
+          repo = Path(".").resolve()
+          excluded = {".git", "node_modules", ".gradle", "android", "_build"}
+          extracted = repo / "_build" / "extracted"
+          extracted.mkdir(parents=True, exist_ok=True)
+
+          def safe_extract(zf, dest):
+              dest = dest.resolve()
+              for item in zf.infolist():
+                  target = (dest / item.filename).resolve()
+                  if target != dest and dest not in target.parents:
+                      raise RuntimeError("Unsafe ZIP path: " + item.filename)
+              zf.extractall(dest)
+
+          seen = set()
+          for depth in range(6):
+              archives = []
+              for item in repo.rglob("*"):
+                  if item.is_file() and item.suffix.lower() == ".zip":
+                      rel = item.relative_to(repo)
+                      if not any(part in excluded for part in rel.parts) and item.resolve() not in seen:
+                          archives.append(item)
+              if not archives:
+                  break
+              for archive in archives:
+                  seen.add(archive.resolve())
+                  dest = extracted / ("zip_%03d" % len(seen))
+                  dest.mkdir(parents=True, exist_ok=True)
+                  print("Extracting:", archive.relative_to(repo))
+                  with zipfile.ZipFile(archive) as zf:
+                      safe_extract(zf, dest)
+
+          candidates = []
+          for item in repo.rglob("index.html"):
+              rel = item.relative_to(repo)
+              if any(part in excluded for part in rel.parts):
+                  continue
+              score = 0
+              if (item.parent / "app.js").exists(): score += 5
+              if (item.parent / "style.css").exists(): score += 5
+              if (item.parent / "assets").exists(): score += 1
+              candidates.append((score, -len(rel.parts), item))
+
+          if not candidates:
+              raise SystemExit("No index.html found. Upload a ZIP containing the web app.")
+
+          candidates.sort(reverse=True)
+          source = candidates[0][2].parent
+          print("Using app folder:", source.relative_to(repo))
+          shutil.copytree(source, repo / "www", dirs_exist_ok=True,
+                          ignore=shutil.ignore_patterns(".git", "node_modules", ".DS_Store"))
+          if not (repo / "www" / "index.html").exists():
+              raise SystemExit("Could not prepare www/index.html")
+          PYTHON
+
+      - name: Create Capacitor Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > package.json <<'JSON'
+          {
+            "name": "nashr-studio-android",
+            "version": "1.0.0",
+            "private": true
+          }
+          JSON
+          npm install --no-audit --no-fund @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+          cat > capacitor.config.json <<'JSON'
+          {
+            "appId": "com.nashr.studio",
+            "appName": "Nashr Studio",
+            "webDir": "www",
+            "bundledWebRuntime": false
+          }
+          JSON
           npx cap add android
           npx cap sync android
 
-      - name: Build APK
+      - name: Build debug APK
+        shell: bash
         run: |
+          set -euo pipefail
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleDebug --no-daemon
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: NashrStudio-APK
+          name: Nashr-Studio-APK
           path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
